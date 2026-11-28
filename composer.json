@@ -2,7 +2,7 @@
     "name": "response-interop/impl",
     "type": "library",
     "description": "Reference implementations of the Response-Interop interfaces.",
-    "keywords": [],
+    "keywords": ["response", "http"],
     "license": "MIT",
     "homepage": "https://github.com/response-interop/impl",
     "authors": [
