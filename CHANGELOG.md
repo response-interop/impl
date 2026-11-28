@@ -38,6 +38,8 @@ conformance review.
 
 - Requires interface `^1.1`.
 
+- Run CI on the `1.x` branch.
+
 ## 1.0.0
 
 First stable release.
