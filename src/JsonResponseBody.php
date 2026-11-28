@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace ResponseInterop\Impl;
 
+use JsonException;
 use ResponseInterop\Interface\ResponseBodyHandler;
 use ResponseInterop\Interface\ResponseBodySenderService;
 use ResponseInterop\Interface\ResponseStruct;
@@ -14,6 +15,11 @@ class JsonResponseBody implements ResponseBodyHandler
         | JSON_HEX_AMP
         | JSON_HEX_QUOT
         | JSON_THROW_ON_ERROR;
+
+    /**
+     * The JSON encoded by prepareResponse(), for sendResponseBody() to send.
+     */
+    protected ?string $encoded = null;
 
     /**
      * @param ?non-empty-string $type
@@ -33,6 +39,9 @@ class JsonResponseBody implements ResponseBodyHandler
      */
     public function prepareResponse(ResponseStruct $response) : void
     {
+        // Encode now, so that a failure comes before any header is sent.
+        $this->encoded = $this->encode();
+
         $response->headers
             ->setHeader('content-type', $this->type ?? 'application/json');
     }
@@ -42,12 +51,29 @@ class JsonResponseBody implements ResponseBodyHandler
      */
     public function sendResponseBody(ResponseBodySenderService $bodySender) : void
     {
-        $bodySender->sendResponseBodyString(
-            (string) json_encode(
+        $encoded = $this->encoded ?? $this->encode();
+        $this->encoded = null;
+        $bodySender->sendResponseBodyString($encoded);
+    }
+
+    /**
+     * Encodes the data, throwing a ResponseException in place of a
+     * JsonException.
+     */
+    protected function encode() : string
+    {
+        try {
+            return (string) json_encode(
                 $this->data,
                 $this->flags ?? static::DEFAULT_FLAGS,
                 $this->depth ?? 512,
-            ),
-        );
+            );
+        } catch (JsonException $e) {
+            throw new ResponseException(
+                "Could not encode JSON body: {$e->getMessage()}",
+                $e->getCode(),
+                $e,
+            );
+        }
     }
 }

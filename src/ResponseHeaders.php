@@ -21,14 +21,14 @@ class ResponseHeaders implements ResponseHeadersCollection
 {
     /**
      * @var array<
-     *     response_header_field_string,
+     *     int|response_header_field_string,
      *     array<response_header_value_string>
      * >
      */
     protected array $fields = [];
 
     /**
-     * @var array<response_cookie_name_string,response_cookie_array>
+     * @var array<int|response_cookie_name_string,response_cookie_array>
      */
     protected array $cookies = [];
 
@@ -43,15 +43,18 @@ class ResponseHeaders implements ResponseHeadersCollection
     public function setHeader(string $field, string $value) : void
     {
         $this->normalizeField($field);
-        $this->assertNotBlank($value);
-        $this->unsetHeader($field);
+        $this->assertNotStatusField($field);
+        $this->assertValidValue($value);
 
         if ($field === 'set-cookie') {
+            $cookie = $this->parseCookie($value);
+            $this->unsetHeader($field);
             $this->fields['set-cookie'] = [];
-            $this->retainCookie($value);
+            $this->retainCookie($value, $cookie);
             return;
         }
 
+        $this->unsetHeader($field);
         $this->fields[$field] = [$value];
     }
 
@@ -66,10 +69,10 @@ class ResponseHeaders implements ResponseHeadersCollection
         }
 
         $this->normalizeField($field);
-        $this->assertNotBlank($value);
+        $this->assertValidValue($value);
 
         if ($field === 'set-cookie') {
-            $this->retainCookie($value);
+            $this->retainCookie($value, $this->parseCookie($value));
             return;
         }
 
@@ -162,7 +165,14 @@ class ResponseHeaders implements ResponseHeadersCollection
         array $attributes = [],
     ) : void
     {
-        $this->assertNotBlank($name);
+        $this->assertValidCookieName($name);
+        $this->assertValidCookieAttributes($attributes);
+
+        // Lower-case the attribute names, as parsing does, so that the array
+        // matches the composed string when parsed.
+
+        /** @var response_cookie_attributes_array */
+        $attributes = array_change_key_case($attributes, CASE_LOWER);
 
         $cookie = [
             'name' => $name,
@@ -170,11 +180,10 @@ class ResponseHeaders implements ResponseHeadersCollection
             'attributes' => $attributes,
         ];
 
+        $string = $this->cookieHelper->composeResponseCookieString($cookie);
         $this->cookies[$cookie['name']] = $cookie;
         $this->fields['set-cookie'] ??= [];
-
-        $this->fields['set-cookie'][$name] = $this->cookieHelper
-            ->composeResponseCookieString($cookie);
+        $this->fields['set-cookie'][$name] = $string;
     }
 
     /**
@@ -208,6 +217,10 @@ class ResponseHeaders implements ResponseHeadersCollection
     {
         unset($this->fields['set-cookie'][$name]);
         unset($this->cookies[$name]);
+
+        if (($this->fields['set-cookie'] ?? null) === []) {
+            unset($this->fields['set-cookie']);
+        }
     }
 
     /**
@@ -231,7 +244,7 @@ class ResponseHeaders implements ResponseHeadersCollection
      */
     public function getCookiesAsStrings() : array
     {
-        /** @var array<response_cookie_name_string,response_header_value_string> */
+        /** @var array<int|response_cookie_name_string,response_header_value_string> */
         $strings = $this->fields['set-cookie'] ?? [];
         return $strings;
     }
@@ -249,9 +262,23 @@ class ResponseHeaders implements ResponseHeadersCollection
     {
         $field = strtolower($field);
 
-        if (! preg_match('/^:?[a-z_][a-z0-9_-]*$/', $field)) {
+        if (! preg_match('/^[a-z_][a-z0-9_-]*$/D', $field)) {
             throw new ResponseException(
                 "Header field name '{$field}' contains invalid characters, or is empty.",
+            );
+        }
+    }
+
+    /**
+     * Rejects the CGI `status` field. Under php-cgi it replaces the status
+     * line, so the response would go out with its value instead of the
+     * `statusCode`.
+     */
+    protected function assertNotStatusField(string $field) : void
+    {
+        if ($field === 'status') {
+            throw new ResponseException(
+                "Header field name 'status' is not allowed; set the statusCode instead.",
             );
         }
     }
@@ -266,9 +293,93 @@ class ResponseHeaders implements ResponseHeadersCollection
     }
 
     /**
-     * @param response_header_value_string $setCookieString
+     * Rejects blank values, and values that header() would refuse.
      */
-    protected function retainCookie(string $setCookieString) : void
+    protected function assertValidValue(string $value) : void
+    {
+        $this->assertNotBlank($value);
+
+        if (strpbrk($value, "\r\n\0") !== false) {
+            throw new ResponseException(
+                "Header value must not contain CR, LF, or NUL.",
+            );
+        }
+    }
+
+    /**
+     * Rejects attributes that would compose into a different or broken
+     * set-cookie string (such as a flag with any value, which browsers treat
+     * as present), names or values that would inject further attributes or
+     * headers, and known attributes whose values do not fit
+     * `response_cookie_attributes_array`.
+     *
+     * @param array<mixed> $attributes
+     */
+    protected function assertValidCookieAttributes(array $attributes) : void
+    {
+        foreach ($attributes as $name => $value) {
+            if (
+                ! is_string($name)
+                || $name === ''
+                || strpbrk($name, "=,; \t\r\n\x0B\x0C\0") !== false
+            ) {
+                throw new ResponseException(
+                    "Invalid cookie attribute name: '{$name}'.",
+                );
+            }
+
+            if ($value !== true && ! is_string($value)) {
+                throw new ResponseException(
+                    "Cookie attribute '{$name}' must be a string or true.",
+                );
+            }
+
+            if (is_string($value) && strpbrk($value, ";\r\n\0") !== false) {
+                throw new ResponseException(
+                    "Cookie attribute '{$name}' must not contain ';', CR, LF, or NUL.",
+                );
+            }
+
+            if (is_string($value) && $value !== trim($value, " \t")) {
+                throw new ResponseException(
+                    "Cookie attribute '{$name}' must not begin or end with SP or HTAB.",
+                );
+            }
+
+            $fits = match (strtolower($name)) {
+                'secure', 'httponly', 'partitioned' => $value === true,
+
+                'max-age'
+                    => is_string($value)
+                        && preg_match('/^-?[0-9]+$/D', $value) === 1,
+
+                'expires', 'path', 'domain', 'samesite' => is_string($value),
+                default => true,
+            };
+
+            if (! $fits) {
+                throw new ResponseException(
+                    "Cookie attribute '{$name}' has a value of the wrong kind.",
+                );
+            }
+        }
+    }
+
+    /**
+     * Rejects the same cookie names that setcookie() rejects.
+     */
+    protected function assertValidCookieName(string $name) : void
+    {
+        if ($name === '' || strpbrk($name, "=,; \t\r\n\x0B\x0C\0") !== false) {
+            throw new ResponseException("Invalid cookie name: '{$name}'.");
+        }
+    }
+
+    /**
+     * @param response_header_value_string $setCookieString
+     * @return response_cookie_array
+     */
+    protected function parseCookie(string $setCookieString) : array
     {
         $cookie = $this->cookieHelper->parseResponseCookieString($setCookieString);
 
@@ -278,6 +389,16 @@ class ResponseHeaders implements ResponseHeadersCollection
             );
         }
 
+        $this->assertValidCookieName($cookie['name']);
+        return $cookie;
+    }
+
+    /**
+     * @param response_header_value_string $setCookieString
+     * @param response_cookie_array $cookie
+     */
+    protected function retainCookie(string $setCookieString, array $cookie) : void
+    {
         $this->fields['set-cookie'][$cookie['name']] = $setCookieString;
         $this->cookies[$cookie['name']] = $cookie;
     }

@@ -55,8 +55,8 @@ class ResponseCookieHelper implements ResponseCookieHelperService
         //
         // 4.  Remove any leading or trailing WSP characters from the name
         // string and the value string.
-        $name = trim(substr($nameValuePair, 0, $equalsPos));
-        $value = trim(substr($nameValuePair, $equalsPos + 1));
+        $name = trim(substr($nameValuePair, 0, $equalsPos), " \t");
+        $value = trim(substr($nameValuePair, $equalsPos + 1), " \t");
 
         // 5.  If the name string is empty, ignore the set-cookie-string
         // entirely.
@@ -66,7 +66,7 @@ class ResponseCookieHelper implements ResponseCookieHelperService
 
         // 6.  The cookie-name is the name string, and the cookie-value is the
         // value string.
-        $cookie['name'] = $this->decode($name);
+        $cookie['name'] = $name;
         $cookie['value'] = $this->decode($value);
 
         // The user agent MUST use an algorithm equivalent to the following
@@ -129,14 +129,14 @@ class ResponseCookieHelper implements ResponseCookieHelperService
                 // character, and the (possibly empty) attribute-value string
                 // consists of the characters after the first %x3D ("=")
                 // character.
-                $name = trim(substr($av, 0, $equalsPos));
-                $value = trim(substr($av, $equalsPos + 1));
+                $name = trim(substr($av, 0, $equalsPos), " \t");
+                $value = trim(substr($av, $equalsPos + 1), " \t");
             } else {
                 // Otherwise:
                 //
                 // The attribute-name string consists of the entire cookie-av
                 // string, and the attribute-value string is empty.
-                $name = trim($av);
+                $name = trim($av, " \t");
 
                 // (Response-Interop specifies that if the cookie has no
                 // `=<attribute-value>` portion, retain it as boolean `true`.)
@@ -148,7 +148,15 @@ class ResponseCookieHelper implements ResponseCookieHelperService
                 continue;
             }
 
-            $attributes[strtolower($name)] = $value;
+            // Fit the attribute to `response_cookie_attributes_array`; one
+            // that does not fit is treated as missing, which leaves any
+            // earlier valid occurrence in place.
+            $name = strtolower($name);
+            $value = $this->fitAttribute($name, $value);
+
+            if ($value !== null) {
+                $attributes[$name] = $value;
+            }
 
             // 7.  Return to Step 1 of this algorithm.
         }
@@ -158,15 +166,54 @@ class ResponseCookieHelper implements ResponseCookieHelperService
     }
 
     /**
+     * Returns the attribute value fitted to `response_cookie_attributes_array`,
+     * following the attribute-specific steps of RFC 6265 section 5.2.1 et al.
+     * where the type requires it, or `null` when the attribute is to be
+     * treated as missing.
+     */
+    protected function fitAttribute(
+        string $name,
+        true|string $value,
+    ) : null|true|string
+    {
+        // A name that PHP would turn into an integer array key cannot be
+        // retained under a string key.
+        if ((string) (int) $name === $name) {
+            return null;
+        }
+
+        return match ($name) {
+            // RFC 6265 5.2.5 and 5.2.6: a flag is present whatever its value.
+            'secure', 'httponly', 'partitioned' => true,
+
+            // RFC 6265 5.2.2: an optional "-" and then only DIGITs.
+            'max-age' => is_string($value) && preg_match('/^-?[0-9]+$/D', $value)
+                ? $value
+                : null,
+
+            // These carry a value; without one, they are invalid.
+            'expires',
+            'path',
+            'domain',
+            'samesite' => is_string($value) ? $value : null,
+
+            default => $value,
+        };
+    }
+
+    /**
      * @inheritdoc
      */
     public function composeResponseCookieString(array $cookie) : string
     {
-        $setCookieString = $this->encode($cookie['name'])
-            . '='
-            . $this->encode($cookie['value']);
+        $this->assertComposable($cookie['name'], $cookie['attributes']);
+        $setCookieString = $cookie['name'] . '=' . $this->encode($cookie['value']);
 
-        foreach ($cookie['attributes'] as $attributeName => $attributeValue) {
+        // Lower-case the attribute names; of two that differ only in case,
+        // the later one wins, as it would when the string is parsed.
+        $attributes = array_change_key_case($cookie['attributes'], CASE_LOWER);
+
+        foreach ($attributes as $attributeName => $attributeValue) {
             $setCookieString .= "; {$attributeName}";
 
             if (is_string($attributeValue)) {
@@ -177,13 +224,57 @@ class ResponseCookieHelper implements ResponseCookieHelperService
         return $setCookieString;
     }
 
+    /**
+     * Rejects what would compose into a string with a different meaning: a
+     * name that setcookie() would reject (an `=` or `;` in it moves where
+     * the name ends and the attributes begin), an attribute name or value
+     * that would inject further attributes, and an attribute value that is
+     * neither a string nor `true` (a `false` flag would compose as present).
+     *
+     * @param array<mixed> $attributes
+     */
+    protected function assertComposable(string $name, array $attributes) : void
+    {
+        if ($name === '' || strpbrk($name, "=,; \t\r\n\x0B\x0C\0") !== false) {
+            throw new ResponseException("Cannot compose cookie name: '{$name}'.");
+        }
+
+        foreach ($attributes as $attributeName => $attributeValue) {
+            if (
+                ! is_string($attributeName)
+                || $attributeName === ''
+                || strpbrk($attributeName, "=,; \t\r\n\x0B\x0C\0") !== false
+            ) {
+                throw new ResponseException(
+                    "Cannot compose cookie attribute name: '{$attributeName}'.",
+                );
+            }
+
+            if ($attributeValue !== true && ! is_string($attributeValue)) {
+                throw new ResponseException(
+                    "Cannot compose cookie attribute '{$attributeName}': "
+                        . "the value must be a string or true.",
+                );
+            }
+
+            if (
+                is_string($attributeValue)
+                && strpbrk($attributeValue, ";\r\n\0") !== false
+            ) {
+                throw new ResponseException(
+                    "Cannot compose cookie attribute '{$attributeName}' value.",
+                );
+            }
+        }
+    }
+
     protected function decode(string $string) : string
     {
-        return urldecode($string);
+        return rawurldecode($string);
     }
 
     protected function encode(string $string) : string
     {
-        return urlencode($string);
+        return rawurlencode($string);
     }
 }
